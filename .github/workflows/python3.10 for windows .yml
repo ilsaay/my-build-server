@@ -1,115 +1,279 @@
-steps:
-      - name: Prepare non-C temp & cache directories
-        run: |
-          $baseRoot = "D:\py310_build"
-          $tmpDir   = Join-Path $baseRoot "tmp"
-          $outDir   = Join-Path $baseRoot "dist"
-          $srcDir   = Join-Path $env:GITHUB_WORKSPACE "src\cpython"
 
-          New-Item -ItemType Directory -Path $tmpDir, $outDir, (Join-Path $env:GITHUB_WORKSPACE "src") -Force | Out-Null
+name: Build Python 3.10 Portable
 
-          "TMP_DIR=$tmpDir" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "OUT_DIR=$outDir" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "SRC_DIR=$srcDir" | Out-File -FilePath $env:GITHUB_ENV -Append
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/build-python310.yml"
 
-          "TEMP=$tmpDir"                  | Out-File -FilePath $env:GITHUB_ENV -Append
-          "TMP=$tmpDir"                   | Out-File -FilePath $env:GITHUB_ENV -Append
-          "NUGET_PACKAGES=$tmpDir\nuget"  | Out-File -FilePath $env:GITHUB_ENV -Append
+permissions:
+  contents: read
 
-      - name: Checkout CPython 3.10 tag inside workspace (D drive)
+env:
+  PYTHON_VERSION: "3.10.19"
+  BUILD_PLATFORM: x64
+  BUILD_CONFIGURATION: Release
+
+jobs:
+  build:
+    name: Build CPython 3.10 Windows x64
+    runs-on: windows-2022
+
+    steps:
+      - name: Checkout CPython source
         uses: actions/checkout@v4
         with:
           repository: python/cpython
-          ref: ${{ inputs.python_tag }}
-          path: src\cpython
-          fetch-depth: 1
+          ref: v3.10.19
+          path: cpython
+          persist-credentials: false
 
-      - name: Setup pinned MSVC compiler toolset
+      - name: Setup MSVC v142
         uses: ilammy/msvc-dev-cmd@v1
         with:
-          arch: ${{ inputs.arch }}
-          toolset: ${{ inputs.toolset }}
+          arch: x64
+          toolset: 14.29
 
-      - name: Build CPython 3.10 with PGO (Release, No Tkinter)
+      - name: Verify compiler
+        shell: pwsh
         run: |
-          $platform = if ("${{ inputs.arch }}" -eq "Win32") { "Win32" } else { "x64" }
-          Push-Location (Join-Path $env:SRC_DIR "PCbuild")
-          try {
-            .\build.bat -c Release -p $platform -e --pgo --no-tkinter
-          } finally {
-            Pop-Location
+          cl.exe
+          if ($LASTEXITCODE -ne 0) {
+            throw "MSVC compiler unavailable"
           }
 
-      - name: Assemble portable standard-library bundle (no pip, no tests)
+      - name: Build CPython
+        shell: pwsh
+        working-directory: cpython
         run: |
-          $arch = "${{ inputs.arch }}"
-          $ver  = "${{ inputs.python_tag }}"
-          $srcDir = $env:SRC_DIR
-          $pkgName = "python-$ver-portable-$arch"
-          $bundleDir = Join-Path $env:OUT_DIR $pkgName
-          $zipPath   = Join-Path $env:OUT_DIR "$pkgName.zip"
-
-          if (Test-Path $bundleDir) { Remove-Item -Path $bundleDir -Recurse -Force }
-          New-Item -ItemType Directory -Path $bundleDir -Force | Out-Null
-
-          $binSource = if ($arch -eq "Win32") {
-            Join-Path $srcDir "PCbuild\win32"
-          } else {
-            Join-Path $srcDir "PCbuild\amd64"
+          cmd /c "PCbuild\build.bat -p x64 -c Release"
+          if ($LASTEXITCODE -ne 0) {
+            throw "CPython compilation failed"
           }
 
-          Get-ChildItem -Path $binSource -Filter "python*.exe" | Copy-Item -Destination $bundleDir -Force
-          Get-ChildItem -Path $binSource -Filter "python*.dll" | Copy-Item -Destination $bundleDir -Force
-          Get-ChildItem -Path $binSource -Filter "vcruntime*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination $bundleDir -Force
-          Get-ChildItem -Path $binSource -Filter "*.pyd" | Copy-Item -Destination $bundleDir -Force
+          if (!(Test-Path "PCbuild\amd64\python.exe")) {
+            throw "python.exe not found"
+          }
 
-          $libTarget = Join-Path $bundleDir "Lib"
-          Copy-Item -Path (Join-Path $srcDir "Lib") -Destination $libTarget -Recurse -Force
+          if (!(Test-Path "PCbuild\amd64\python310.dll")) {
+            throw "python310.dll not found"
+          }
 
-          foreach ($prune in @("test", "idlelib", "tkinter", "turtledemo", "ensurepip", "__pycache__")) {
-            $targetPath = Join-Path $libTarget $prune
-            if (Test-Path $targetPath) {
-              Remove-Item -Path $targetPath -Recurse -Force -ErrorAction SilentlyContinue
+      - name: Create portable runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $source = "cpython"
+          $build = "$source\PCbuild\amd64"
+          $runtime = "dist\Python310"
+
+          New-Item -ItemType Directory -Force $runtime | Out-Null
+
+          # Python executables
+          Copy-Item "$build\python.exe" $runtime
+          if (Test-Path "$build\pythonw.exe") {
+            Copy-Item "$build\pythonw.exe" $runtime
+          }
+
+          # Native extension modules and DLL dependencies
+          Get-ChildItem $build -File |
+            Where-Object {
+              $_.Extension -in @(".dll", ".pyd")
+            } |
+            Copy-Item -Destination $runtime -Force
+
+          # Standard library
+          Copy-Item "$source\Lib" "$runtime\Lib" -Recurse
+
+          # Remove unnecessary standard-library components
+          $remove = @(
+            "test",
+            "tests",
+            "idlelib",
+            "tkinter",
+            "turtledemo",
+            "ensurepip",
+            "venv",
+            "distutils",
+            "lib2to3",
+            "ctypes",
+            "multiprocessing",
+            "pydoc",
+            "unittest"
+          )
+
+          foreach ($item in $remove) {
+            $path = Join-Path "$runtime\Lib" $item
+            if (Test-Path $path) {
+              Remove-Item $path -Recurse -Force
             }
           }
 
-          @(
-            "."
-            "Lib"
-            "DLLs"
-          ) | Set-Content -Path (Join-Path $bundleDir "python310._pth") -Encoding ASCII
+          # Remove Python package installers if present
+          Get-ChildItem "$runtime\Lib" -Directory -Filter "pip*" |
+            Remove-Item -Recurse -Force
 
-          Compress-Archive -Path "$bundleDir\*" -DestinationPath $zipPath -Force
-          Get-FileHash -Algorithm SHA256 $zipPath | Format-List | Out-File (Join-Path $env:OUT_DIR "SHA256SUMS.txt")
+          # Bundle MSVC 2019 runtime
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
 
-      - name: Smoke test portable Python
-        run: |
-          $arch = "${{ inputs.arch }}"
-          $ver  = "${{ inputs.python_tag }}"
-          $pkgName = "python-$ver-portable-$arch"
-          $bundleDir = Join-Path $env:OUT_DIR $pkgName
-          $pyExe = Join-Path $bundleDir "python.exe"
-
-          if (-not (Test-Path $pyExe)) {
-            Write-Error "Portable python.exe not found"
-            exit 1
+          if (!(Test-Path $vswhere)) {
+            throw "vswhere.exe unavailable"
           }
 
-          & $pyExe -I -c "import sys, json, hashlib; print('OK', sys.version.split()[0], len(json.dumps({'a':1})))"
+          $vs = & $vswhere -latest -products '*' -property installationPath
 
-      - name: Clean temporary build/cache folders & stage artifact
+          if (!$vs) {
+            throw "Visual Studio installation not found"
+          }
+
+          $crt = Get-ChildItem "$vs\VC\Redist\MSVC" `
+            -Directory -Filter "Microsoft.VC142.CRT" -Recurse |
+            Where-Object { $_.FullName -match '\\x64\\Microsoft\.VC142\.CRT$' } |
+            Select-Object -First 1
+
+          if (!$crt) {
+            throw "MSVC v142 x64 runtime not found"
+          }
+
+          Copy-Item "$($crt.FullName)\*.dll" $runtime -Force
+
+          # Pack standard library
+          Compress-Archive `
+            -Path "$runtime\Lib\*" `
+            -DestinationPath "$runtime\python310.zip" `
+            -CompressionLevel Optimal
+
+          Remove-Item "$runtime\Lib" -Recurse -Force
+
+          # Isolated Python module search path
+          @(
+            "python310.zip"
+            "."
+          ) | Set-Content "$runtime\python310._pth" -Encoding ASCII
+
+          # Portable launcher
+          @'
+          @echo off
+          setlocal
+          set "ROOT=%~dp0"
+          set "TEMP=%ROOT%temp"
+          set "TMP=%ROOT%temp"
+          if not exist "%TEMP%" mkdir "%TEMP%"
+          "%ROOT%python.exe" -I -B %*
+          exit /b %ERRORLEVEL%
+          '@ | Set-Content "$runtime\python.cmd" -Encoding ASCII
+
+          # Directory layout
+          New-Item -ItemType Directory -Force "$runtime\temp" | Out-Null
+
+          # Build information
+          @"
+          CPython $env:PYTHON_VERSION
+          Platform: Windows x64
+          Compiler: MSVC v142
+          Configuration: Release
+          Standard library: Bundled
+          pip: Excluded
+          ensurepip: Excluded
+          User site: Disabled
+          Bytecode cache: Disabled by launcher
+          "@ | Set-Content "$runtime\BUILD-INFO.txt"
+
+      - name: Runtime verification
+        shell: pwsh
         run: |
-          $stageDir = Join-Path $env:GITHUB_WORKSPACE "artifact_out"
-          New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+          $ErrorActionPreference = "Stop"
+          $python = "dist\Python310\python.exe"
 
-          Get-ChildItem -Path $env:OUT_DIR -Filter "*.zip" | Copy-Item -Destination $stageDir -Force
-          Get-ChildItem -Path $env:OUT_DIR -Filter "SHA256SUMS.txt" | Copy-Item -Destination $stageDir -Force
+          # Core standard library
+          & $python -I -B -c @"
+          import sys
+          import os
+          import json
+          import hashlib
+          import ssl
+          import sqlite3
+          import urllib.request
+          import http.client
+          import asyncio
+          import csv
+          import re
+          import math
+          import statistics
+          import pathlib
+          import datetime
+          import zipfile
+          import xml.etree.ElementTree
+          print("Python:", sys.version)
+          print("Architecture:", sys.maxsize > 2**32)
+          print("Standard library: OK")
+          "@
 
-          if (Test-Path $env:TMP_DIR) { Remove-Item -Path $env:TMP_DIR -Recurse -Force -ErrorAction SilentlyContinue }
+          if ($LASTEXITCODE -ne 0) {
+            throw "Standard library verification failed"
+          }
 
-      - name: Upload portable Python artifact
+          # Verify excluded components
+          & $python -I -B -c @"
+          import importlib.util
+          excluded = ["pip", "ensurepip", "tkinter", "ctypes",
+                      "multiprocessing", "unittest", "idlelib"]
+          for name in excluded:
+              if importlib.util.find_spec(name) is not None:
+                  raise RuntimeError("Unexpected module: " + name)
+          print("Excluded components: OK")
+          "@
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Exclusion verification failed"
+          }
+
+          # Verify no external site-packages
+          & $python -I -B -c @"
+          import sys
+          for path in sys.path:
+              if "site-packages" in path.lower():
+                  raise RuntimeError("Unexpected site-packages: " + path)
+          print("Isolated module paths: OK")
+          "@
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Isolation verification failed"
+          }
+
+          # Verify pip cannot be imported
+          & $python -I -B -c "import pip"
+          if ($LASTEXITCODE -eq 0) {
+            throw "pip unexpectedly available"
+          }
+
+      - name: Generate SHA256 manifest
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem "dist\Python310" -File |
+            Sort-Object Name
+
+          $lines = foreach ($file in $files) {
+            $hash = (Get-FileHash $file.FullName -Algorithm SHA256).Hash
+            "$hash  $($file.Name)"
+          }
+
+          $lines | Set-Content "dist\Python310\SHA256SUMS.txt"
+
+      - name: Package portable Python
+        shell: pwsh
+        run: |
+          Compress-Archive `
+            -Path "dist\Python310\*" `
+            -DestinationPath "Python310-Windows-x64-Portable.zip" `
+            -CompressionLevel Optimal
+
+      - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: python310-portable-${{ inputs.arch }}-${{ inputs.python_tag }}
-          path: artifact_out/*
-          if-no-files-error: true
+          name: Python310-Windows-x64-Portable
+          path: Python310-Windows-x64-Portable.zip
+          if-no-files-found: error
+          retention-days: 30
