@@ -1,534 +1,337 @@
 
-name: Build Python 3.10 Portable
+name: Build Minimal CPython 3.10 x64
 
 on:
   workflow_dispatch:
   push:
     paths:
-      - ".github/workflows/build-python310.yml"
+      - ".github/workflows/build-python310-minimal.yml"
 
 permissions:
   contents: read
 
-env:
-  PYTHON_VERSION: "3.10.19"
-  BOOTSTRAP_VERSION: "3.10.4"
-  BUILD_CONFIGURATION: Release
-  BUILD_PLATFORM: x64
+concurrency:
+  group: minimal-python310-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
-    name: CPython 3.10 Windows x64
+    name: CPython 3.10.19 Minimal x64
     runs-on: windows-2022
 
-    steps:
-      # --------------------------------------------------
-      # 1. Checkout fixed CPython source
-      # --------------------------------------------------
+    env:
+      PYTHON_VERSION: "3.10.19"
+      BOOTSTRAP_VERSION: "3.12.10"
+      BUILD_CONFIGURATION: "Release"
+      BUILD_PLATFORM: "x64"
+      SOURCE_DIR: "cpython"
+      DIST_DIR: "dist"
+      PACKAGE_NAME: "python310-minimal-x64"
 
-      - name: Checkout CPython
+    steps:
+      - name: Checkout workflow repository
+        uses: actions/checkout@v4
+
+      - name: Checkout CPython source
         uses: actions/checkout@v4
         with:
           repository: python/cpython
           ref: v3.10.19
           path: cpython
-          persist-credentials: false
+          fetch-depth: 1
 
-      # --------------------------------------------------
-      # 2. Setup MSVC v142
-      # --------------------------------------------------
-
-      - name: Setup MSVC v142
+      - name: Configure MSVC v142 x64
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
           toolset: 14.29
 
-      - name: Verify compiler
+      - name: Install bootstrap Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12.10"
+          architecture: x64
+
+      - name: Configure bootstrap interpreter
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
 
-          cl.exe
+          $python = (Get-Command python.exe).Source
+          $version = & $python -c "import sys; print('.'.join(map(str, sys.version_info[:3])))"
 
           if ($LASTEXITCODE -ne 0) {
-            throw "MSVC compiler unavailable"
+            throw "Cannot execute bootstrap Python."
           }
 
-          Write-Host "MSVC compiler ready"
+          if ($version -ne "${{ env.BOOTSTRAP_VERSION }}") {
+            throw "Unexpected bootstrap Python version: $version"
+          }
 
-      # --------------------------------------------------
-      # 3. Install fixed Python bootstrap
-      # --------------------------------------------------
+          "HOST_PYTHON=$python" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-      - name: Install Python 3.10 bootstrap
-        shell: pwsh
+          Write-Host "Bootstrap Python: $python"
+          Write-Host "Bootstrap version: $version"
+
+      - name: Build CPython minimal extensions
+        shell: cmd
         working-directory: cpython
         run: |
-          $ErrorActionPreference = "Stop"
+          set HOST_PYTHON=%HOST_PYTHON%
+          set IncludeLibffi=false
+          set IncludeTkinter=false
+          set IncludeCTypes=false
+          PCbuild\build.bat -p x64 -c Release --no-ctypes --no-tkinter "/p:IncludeTests=false"
 
-          $version = "3.10.4"
-
-          $external = Join-Path $PWD "externals"
-          $package = Join-Path $external "pythonx86"
-          $python = Join-Path $package "tools\python.exe"
-
-          New-Item -ItemType Directory -Force $external |
-            Out-Null
-
-          # Do not allow the CPython build script to select
-          # the latest Python bootstrap from NuGet.
-
-          $url = "https://api.nuget.org/v3-flatcontainer/pythonx86/$version/pythonx86.$version.nupkg"
-
-          $nupkg = Join-Path $env:RUNNER_TEMP "pythonx86.nupkg"
-          $extract = Join-Path $env:RUNNER_TEMP "pythonx86-extract"
-
-          Invoke-WebRequest `
-            -Uri $url `
-            -OutFile $nupkg
-
-          if (!(Test-Path $nupkg)) {
-            throw "Bootstrap package download failed"
-          }
-
-          if (Test-Path $extract) {
-            Remove-Item $extract -Recurse -Force
-          }
-
-          Expand-Archive `
-            -Path $nupkg `
-            -DestinationPath $extract `
-            -Force
-
-          if (!(Test-Path "$extract\tools\python.exe")) {
-            throw "Invalid bootstrap package layout"
-          }
-
-          if (Test-Path $package) {
-            Remove-Item $package -Recurse -Force
-          }
-
-          New-Item -ItemType Directory -Force $package |
-            Out-Null
-
-          Copy-Item "$extract\*" $package -Recurse -Force
-
-          if (!(Test-Path $python)) {
-            throw "Bootstrap python.exe missing"
-          }
-
-          $bootstrapVersion = & $python --version 2>&1
-
-          Write-Host "Bootstrap: $bootstrapVersion"
-
-          if ($bootstrapVersion -notmatch "Python 3\.10\.4") {
-            throw "Unexpected bootstrap interpreter version"
-          }
-
-          Write-Host "Python bootstrap successfully pinned to 3.10.4"
-
-      # --------------------------------------------------
-      # 4. Build CPython
-      # --------------------------------------------------
-
-      - name: Build CPython
-        shell: pwsh
-        working-directory: cpython
-        run: |
-          $ErrorActionPreference = "Stop"
-
-          $bootstrap = "externals\pythonx86\tools\python.exe"
-
-          if (!(Test-Path $bootstrap)) {
-            throw "Pinned bootstrap interpreter unavailable"
-          }
-
-          $version = & $bootstrap --version 2>&1
-
-          if ($version -notmatch "3\.10\.4") {
-            throw "Incorrect bootstrap interpreter: $version"
-          }
-
-          cmd /c "PCbuild\build.bat -p x64 -c Release"
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "CPython compilation failed"
-          }
-
-          $build = "PCbuild\amd64"
-
-          if (!(Test-Path "$build\python.exe")) {
-            throw "python.exe missing"
-          }
-
-          if (!(Test-Path "$build\python310.dll")) {
-            throw "python310.dll missing"
-          }
-
-          Write-Host "CPython compilation successful"
-
-      # --------------------------------------------------
-      # 5. Create portable runtime
-      # --------------------------------------------------
-
-      - name: Create portable runtime
+      - name: Verify build outputs
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
 
-          $source = "cpython"
-          $build = "$source\PCbuild\amd64"
-          $runtime = "dist\Python310"
+          $build = "cpython\PCbuild\amd64"
 
-          New-Item -ItemType Directory -Force $runtime |
-            Out-Null
-
-          # Executables
-          Copy-Item "$build\python.exe" $runtime
-
-          if (Test-Path "$build\pythonw.exe") {
-            Copy-Item "$build\pythonw.exe" $runtime
-          }
-
-          # Required runtime DLLs and extension modules
-          Get-ChildItem $build -File |
-            Where-Object {
-              $_.Extension -in @(".dll", ".pyd")
-            } |
-            ForEach-Object {
-              Copy-Item $_.FullName $runtime -Force
-            }
-
-          # Full Python standard library
-          Copy-Item "$source\Lib" "$runtime\Lib" -Recurse
-
-          # Remove unnecessary components only
-          $remove = @(
-            "test",
-            "tests",
-            "idlelib",
-            "tkinter",
-            "turtledemo",
-            "ensurepip"
+          $required = @(
+            "python.exe",
+            "python3.dll",
+            "python310.dll",
+            "_ssl.pyd",
+            "_hashlib.pyd",
+            "_socket.pyd",
+            "_asyncio.pyd",
+            "libssl-1_1.dll",
+            "libcrypto-1_1.dll"
           )
 
-          foreach ($item in $remove) {
-            $path = Join-Path "$runtime\Lib" $item
-
-            if (Test-Path $path) {
-              Remove-Item $path -Recurse -Force
+          foreach ($file in $required) {
+            $path = Join-Path $build $file
+            if (!(Test-Path $path)) {
+              throw "Required build output missing: $path"
             }
           }
 
-          # Remove pip if present
-          foreach ($item in @("pip", "pip-*")) {
-            Get-ChildItem "$runtime\Lib" -Directory `
-              -Filter $item -ErrorAction SilentlyContinue |
-              Remove-Item -Recurse -Force
-          }
+          Write-Host "Required CPython build outputs found."
 
-          # Bundle Visual C++ 2019 runtime
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+      - name: Package minimal runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
 
-          if (!(Test-Path $vswhere)) {
-            throw "Visual Studio locator unavailable"
-          }
+          $build = "cpython\PCbuild\amd64"
+          $stdlib = "cpython\Lib"
+          $out = "dist\python310"
 
-          $vs = & $vswhere `
-            -latest `
-            -products '*' `
-            -property installationPath
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          New-Item -ItemType Directory -Force -Path "$out\runtime\temp" | Out-Null
 
-          if (!$vs) {
-            throw "Visual Studio installation unavailable"
-          }
-
-          $crt = Get-ChildItem "$vs\VC\Redist\MSVC" `
-            -Directory -Recurse |
-            Where-Object {
-              $_.Name -eq "Microsoft.VC142.CRT" -and
-              $_.FullName -match '\\x64\\Microsoft\.VC142\.CRT$'
-            } |
-            Select-Object -First 1
-
-          if (!$crt) {
-            throw "MSVC v142 x64 runtime unavailable"
-          }
-
-          Copy-Item "$($crt.FullName)\*.dll" $runtime -Force
-
-          # Create standard library archive
-          Compress-Archive `
-            -Path "$runtime\Lib\*" `
-            -DestinationPath "$runtime\python310.zip" `
-            -CompressionLevel Optimal
-
-          Remove-Item "$runtime\Lib" -Recurse -Force
-
-          # Isolated Python module search path
-          @(
-            "python310.zip"
-            "."
-          ) | Set-Content `
-            "$runtime\python310._pth" `
-            -Encoding ASCII
-
-          # Portable directories
-          $directories = @(
-            "temp",
-            "home",
-            "appdata",
-            "localappdata"
+          # Core interpreter files.
+          $core = @(
+            "python.exe",
+            "python3.dll",
+            "python310.dll",
+            "libssl-1_1.dll",
+            "libcrypto-1_1.dll"
           )
 
-          foreach ($directory in $directories) {
-            New-Item -ItemType Directory -Force `
-              "$runtime\$directory" |
-              Out-Null
+          foreach ($name in $core) {
+            Copy-Item (Join-Path $build $name) $out
           }
 
-          # Portable launcher
+          # Only the extension modules required by this profile.
+          $extensions = @(
+            "_asyncio.pyd",
+            "_decimal.pyd",
+            "_elementtree.pyd",
+            "_overlapped.pyd",
+            "_queue.pyd",
+            "_socket.pyd",
+            "_ssl.pyd",
+            "_hashlib.pyd",
+            "_uuid.pyd",
+            "pyexpat.pyd",
+            "select.pyd",
+            "unicodedata.pyd"
+          )
+
+          foreach ($name in $extensions) {
+            $source = Join-Path $build $name
+            if (!(Test-Path $source)) {
+              throw "Required extension missing: $source"
+            }
+            Copy-Item $source $out
+          }
+
+          # App-local MSVC runtime.
+          $crtPatterns = @(
+            "vcruntime140.dll",
+            "vcruntime140_1.dll",
+            "msvcp140.dll",
+            "msvcp140_1.dll",
+            "msvcp140_2.dll",
+            "msvcp140_atomic_wait.dll",
+            "msvcp140_codecvt_ids.dll",
+            "concrt140.dll",
+            "vccorlib140.dll"
+          )
+
+          foreach ($name in $crtPatterns) {
+            $source = Join-Path $build $name
+            if (Test-Path $source) {
+              Copy-Item $source $out
+            }
+          }
+
+          # Build a reduced standard-library archive.
+          @'
+          import os
+          import zipfile
+
+          source = os.path.abspath("cpython/Lib")
+          target = os.path.abspath("dist/python310/python310.zip")
+
+          excluded_dirs = {
+              "test", "tests", "idlelib", "tkinter", "turtledemo",
+              "ensurepip", "venv", "distutils", "lib2to3",
+              "unittest", "ctypes", "multiprocessing", "sqlite3",
+              "curses", "pydoc_data"
+          }
+
+          excluded_files = {
+              "pydoc.py", "doctest.py"
+          }
+
+          with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
+              for root, dirs, files in os.walk(source):
+                  dirs[:] = [
+                      d for d in dirs
+                      if d not in excluded_dirs
+                      and d != "__pycache__"
+                  ]
+
+                  for filename in files:
+                      if filename in excluded_files:
+                          continue
+                      if filename.endswith((".pyc", ".pyo")):
+                          continue
+
+                      full = os.path.join(root, filename)
+                      relative = os.path.relpath(full, source).replace(os.sep, "/")
+                      archive.write(full, relative)
+
+          print("Created:", target)
+          print("Size:", os.path.getsize(target))
+          '@ | Set-Content -Encoding utf8 pack_stdlib.py
+
+          & $env:HOST_PYTHON pack_stdlib.py
+          if ($LASTEXITCODE -ne 0) {
+            throw "Standard library packaging failed."
+          }
+
+          # Isolated Python path: no user site-packages.
+          @'
+          python310.zip
+          .
+          '@ | Set-Content -Encoding ascii "$out\python310._pth"
+
+          # Portable launcher and redirected writable locations.
           @'
           @echo off
           setlocal
-
           set "ROOT=%~dp0"
-
-          set "TEMP=%ROOT%temp"
-          set "TMP=%ROOT%temp"
-
-          set "HOME=%ROOT%home"
-          set "USERPROFILE=%ROOT%home"
-
-          set "APPDATA=%ROOT%appdata"
-          set "LOCALAPPDATA=%ROOT%localappdata"
-
-          "%ROOT%python.exe" -I -B %*
-
+          set "PYTHONHOME=%ROOT%"
+          set "PYTHONNOUSERSITE=1"
+          set "PYTHONDONTWRITEBYTECODE=1"
+          set "HOME=%ROOT%runtime"
+          set "USERPROFILE=%ROOT%runtime"
+          set "APPDATA=%ROOT%runtime"
+          set "LOCALAPPDATA=%ROOT%runtime"
+          set "TEMP=%ROOT%runtime\temp"
+          set "TMP=%ROOT%runtime\temp"
+          "%ROOT%python.exe" %*
           exit /b %ERRORLEVEL%
-          '@ | Set-Content `
-            "$runtime\python.cmd" `
-            -Encoding ASCII
+          '@ | Set-Content -Encoding ascii "$out\python.cmd"
 
-          # Build information
           @"
-          CPython: $env:PYTHON_VERSION
-          Architecture: Windows x64
-          Compiler: MSVC v142
+          CPython: ${{ env.PYTHON_VERSION }}
+          Architecture: x64
           Configuration: Release
-          Bootstrap: Python $env:BOOTSTRAP_VERSION
+          Profile: Minimal HTTPS
+          Bootstrap Python: ${{ env.BOOTSTRAP_VERSION }}
+          Standard library: reduced archive
+          pip: excluded
+          ensurepip: excluded
+          Tkinter: excluded
+          ctypes: excluded
+          SQLite: excluded
+          Test extensions: excluded
+          "@ | Set-Content -Encoding utf8 "$out\BUILD-INFO.txt"
 
-          pip: Removed
-          ensurepip: Removed
-          tkinter: Removed
-          IDLE: Removed
-          Test suite: Removed
-
-          Standard library: Bundled
-          User site: Disabled
-          Bytecode generation: Disabled
-          Portable TEMP: Enabled
-          Portable HOME: Enabled
-          "@ | Set-Content "$runtime\BUILD-INFO.txt"
-
-          # Include upstream license
-          Copy-Item "$source\LICENSE" "$runtime\LICENSE.txt"
-
-      # --------------------------------------------------
-      # 6. Verify runtime
-      # --------------------------------------------------
-
-      - name: Verify portable Python
+      - name: Runtime smoke tests
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
 
-          $runtime = "$PWD\dist\Python310"
+          $python = "dist\python310\python.exe"
 
-          $env:TEMP = "$runtime\temp"
-          $env:TMP = "$runtime\temp"
-          $env:USERPROFILE = "$runtime\home"
-          $env:HOME = "$runtime\home"
-          $env:APPDATA = "$runtime\appdata"
-          $env:LOCALAPPDATA = "$runtime\localappdata"
-
-          $python = "$runtime\python.exe"
-
-          # Verify Python version
-          & $python -I -B -c @"
-          import sys
-
-          assert sys.version_info[:2] == (3, 10)
-          assert sys.maxsize > 2**32
-
-          print(sys.version)
-          print("Python version: OK")
-          "@
-
+          & $python -c "import sys; print(sys.version); print(sys.flags)"
           if ($LASTEXITCODE -ne 0) {
-            throw "Version verification failed"
+            throw "Python startup failed."
           }
 
-          # Verify standard library
-          & $python -I -B -c @"
-          import os
-          import sys
-          import json
-          import re
-          import math
-          import hashlib
-          import hmac
-          import secrets
-          import ssl
-          import sqlite3
-          import urllib.request
-          import http.client
-          import asyncio
-          import csv
-          import pathlib
-          import datetime
-          import zipfile
-          import xml.etree.ElementTree
-          import ctypes
-          import multiprocessing
-          import unittest
-          import concurrent.futures
-
-          print("Standard library verification: OK")
-          "@
-
+          & $python -c "import os,json,re,pathlib,datetime,hashlib,ssl,socket,urllib.request,asyncio,logging,encodings,importlib; print('CORE IMPORTS OK'); print(ssl.OPENSSL_VERSION)"
           if ($LASTEXITCODE -ne 0) {
-            throw "Standard library verification failed"
+            throw "Core standard-library or HTTPS import test failed."
           }
 
-          # Verify excluded modules
-          & $python -I -B -c @"
-          import importlib.util
-
-          excluded = [
-              "pip",
-              "ensurepip",
-              "tkinter",
-              "idlelib"
-          ]
-
-          for name in excluded:
-              if importlib.util.find_spec(name) is not None:
-                  raise RuntimeError("Unexpected module: " + name)
-
-          print("Excluded module verification: OK")
-          "@
-
+          & $python -c "import sys; assert sys.flags.isolated == 1; assert sys.flags.no_site == 1; print('ISOLATION OK')"
           if ($LASTEXITCODE -ne 0) {
-            throw "Excluded module verification failed"
+            throw "Isolation test failed."
           }
 
-          # Verify isolated paths
-          & $python -I -B -c @"
-          import sys
-
-          for path in sys.path:
-              if "site-packages" in path.lower():
-                  raise RuntimeError("Unexpected path: " + path)
-
-          print("Isolated paths: OK")
-          "@
-
+          & $python -c "import sys; assert not any('site-packages' in p.lower() for p in sys.path); print('NO SITE-PACKAGES OK')"
           if ($LASTEXITCODE -ne 0) {
-            throw "Isolation verification failed"
+            throw "Unexpected site-packages path."
           }
 
-          # Verify pip unavailable
-          & $python -I -B -c "import pip"
-
+          & $python -c "import pip"
           if ($LASTEXITCODE -eq 0) {
-            throw "pip unexpectedly available"
+            throw "pip unexpectedly exists."
           }
 
-          # Verify temporary directory
-          & $python -I -B -c @"
-          import tempfile
-          import os
+          Write-Host "All runtime smoke tests passed."
 
-          path = tempfile.gettempdir()
-
-          print("Temporary directory:", path)
-
-          if not path.lower().startswith(os.environ["TEMP"].lower()):
-              raise RuntimeError("Temporary directory escaped portable directory")
-
-          print("Portable temporary directory: OK")
-          "@
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "Portable directory verification failed"
-          }
-
-          Write-Host "ALL RUNTIME TESTS PASSED"
-
-      # --------------------------------------------------
-      # 7. Generate SHA256 manifest
-      # --------------------------------------------------
-
-      - name: Generate SHA256 manifest
+      - name: Generate SHA256 checksums
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
 
-          $runtime = "dist\Python310"
-          $manifest = "$runtime\SHA256SUMS.txt"
+          $root = (Resolve-Path "dist\python310").Path
 
-          $files = Get-ChildItem $runtime -File -Recurse |
-            Where-Object {
-              $_.FullName -ne (Join-Path $PWD $manifest)
+          Get-ChildItem $root -Recurse -File |
+            Where-Object { $_.Name -ne "SHA256SUMS.txt" } |
+            ForEach-Object {
+              $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+              $relative = $_.FullName.Substring($root.Length + 1)
+              "$hash  $relative"
             } |
-            Sort-Object FullName
+            Set-Content -Encoding ascii "$root\SHA256SUMS.txt"
 
-          $lines = foreach ($file in $files) {
-            $hash = (Get-FileHash `
-              $file.FullName `
-              -Algorithm SHA256).Hash
-
-            $relative = $file.FullName.Substring(
-              (Resolve-Path $runtime).Path.Length + 1
-            )
-
-            "$hash  $relative"
-          }
-
-          $lines | Set-Content $manifest -Encoding ASCII
-
-          Write-Host "SHA256 manifest generated"
-
-      # --------------------------------------------------
-      # 8. Package
-      # --------------------------------------------------
-
-      - name: Package portable Python
+      - name: Create portable ZIP
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
 
           Compress-Archive `
-            -Path "dist\Python310\*" `
-            -DestinationPath "Python310-Windows-x64-Portable.zip" `
+            -Path "dist\python310\*" `
+            -DestinationPath "dist\python310-minimal-x64.zip" `
             -CompressionLevel Optimal
 
-          if (!(Test-Path "Python310-Windows-x64-Portable.zip")) {
-            throw "Portable archive generation failed"
-          }
+          Get-Item "dist\python310-minimal-x64.zip" |
+            Format-List Name,Length
 
-          Write-Host "Portable package created"
-
-      # --------------------------------------------------
-      # 9. Upload
-      # --------------------------------------------------
-
-      - name: Upload artifact
+      - name: Upload portable runtime
         uses: actions/upload-artifact@v4
         with:
-          name: Python310-Windows-x64-Portable
-          path: Python310-Windows-x64-Portable.zip
+          name: python310-minimal-x64
+          path: dist/python310-minimal-x64.zip
           if-no-files-found: error
           retention-days: 30
