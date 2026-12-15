@@ -1,63 +1,27 @@
-name: Build Portable CPython 3.10 (Windows, PGO, No-C-Cache)
-
-on:
-  workflow_dispatch:
-    inputs:
-      python_tag:
-        description: "CPython 3.10 tag (e.g. v3.10.15)"
-        required: true
-        default: "v3.10.15"
-      arch:
-        description: "Target architecture (x64 or Win32)"
-        required: true
-        default: "x64"
-      toolset:
-        description: "Pinned MSVC toolset (avoid latest, e.g. 14.3 or 14.2)"
-        required: true
-        default: "14.3"
-
-# 关闭常见遥测与冗余调试输出
-env:
-  DO_NOT_TRACK: "1"
-  TELEMETRY_OPTOUT: "1"
-  ACTIONS_STEP_DEBUG: "false"
-  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
-
-permissions:
-  contents: read
-
-jobs:
-  build-portable-python:
-    runs-on: windows-2022
-    defaults:
-      run:
-        shell: pwsh
-
-    steps:
+steps:
       - name: Prepare non-C temp & cache directories
         run: |
-          # 优先使用非 C 盘（如 D:\），若无 D:\ 则退回工作区目录，避免写入 C 盘缓存
-          $baseRoot = if (Test-Path "D:\") { "D:\py310_build" } else { Join-Path (Get-Location) ".py310_build" }
-          $workDir = Join-Path $baseRoot "work"
-          $tmpDir  = Join-Path $baseRoot "tmp"
-          $outDir  = Join-Path $baseRoot "dist"
+          $baseRoot = "D:\py310_build"
+          $tmpDir   = Join-Path $baseRoot "tmp"
+          $outDir   = Join-Path $baseRoot "dist"
+          $srcDir   = Join-Path $env:GITHUB_WORKSPACE "src\cpython"
 
-          New-Item -ItemType Directory -Path $workDir, $tmpDir, $outDir -Force | Out-Null
+          New-Item -ItemType Directory -Path $tmpDir, $outDir, (Join-Path $env:GITHUB_WORKSPACE "src") -Force | Out-Null
 
-          "WORK_DIR=$workDir" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "TMP_DIR=$tmpDir"   | Out-File -FilePath $env:GITHUB_ENV -Append
-          "OUT_DIR=$outDir"   | Out-File -FilePath $env:GITHUB_ENV -Append
+          "TMP_DIR=$tmpDir" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "OUT_DIR=$outDir" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "SRC_DIR=$srcDir" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-          "TEMP=$tmpDir"      | Out-File -FilePath $env:GITHUB_ENV -Append
-          "TMP=$tmpDir"       | Out-File -FilePath $env:GITHUB_ENV -Append
-          "NUGET_PACKAGES=$tmpDir\nuget" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "TEMP=$tmpDir"                  | Out-File -FilePath $env:GITHUB_ENV -Append
+          "TMP=$tmpDir"                   | Out-File -FilePath $env:GITHUB_ENV -Append
+          "NUGET_PACKAGES=$tmpDir\nuget"  | Out-File -FilePath $env:GITHUB_ENV -Append
 
-      - name: Checkout CPython 3.10 tag into non-C work dir
+      - name: Checkout CPython 3.10 tag inside workspace (D drive)
         uses: actions/checkout@v4
         with:
           repository: python/cpython
           ref: ${{ inputs.python_tag }}
-          path: D:\py310_build\work\cpython
+          path: src\cpython
           fetch-depth: 1
 
       - name: Setup pinned MSVC compiler toolset
@@ -69,10 +33,8 @@ jobs:
       - name: Build CPython 3.10 with PGO (Release, No Tkinter)
         run: |
           $platform = if ("${{ inputs.arch }}" -eq "Win32") { "Win32" } else { "x64" }
-          $srcDir = Join-Path $env:WORK_DIR "cpython"
-          Push-Location "$srcDir\PCbuild"
+          Push-Location (Join-Path $env:SRC_DIR "PCbuild")
           try {
-            # PGO 构建会先插桩、跑训练脚本、再生成优化后的 Release 产物
             .\build.bat -c Release -p $platform -e --pgo --no-tkinter
           } finally {
             Pop-Location
@@ -82,7 +44,7 @@ jobs:
         run: |
           $arch = "${{ inputs.arch }}"
           $ver  = "${{ inputs.python_tag }}"
-          $srcDir = Join-Path $env:WORK_DIR "cpython"
+          $srcDir = $env:SRC_DIR
           $pkgName = "python-$ver-portable-$arch"
           $bundleDir = Join-Path $env:OUT_DIR $pkgName
           $zipPath   = Join-Path $env:OUT_DIR "$pkgName.zip"
@@ -96,13 +58,11 @@ jobs:
             Join-Path $srcDir "PCbuild\amd64"
           }
 
-          # 复制核心可执行文件、动态库与扩展模块（过滤掉测试/无关工具按需调整）
           Get-ChildItem -Path $binSource -Filter "python*.exe" | Copy-Item -Destination $bundleDir -Force
           Get-ChildItem -Path $binSource -Filter "python*.dll" | Copy-Item -Destination $bundleDir -Force
           Get-ChildItem -Path $binSource -Filter "vcruntime*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination $bundleDir -Force
           Get-ChildItem -Path $binSource -Filter "*.pyd" | Copy-Item -Destination $bundleDir -Force
 
-          # 复制标准库并移除测试套件与 pip/ensurepip
           $libTarget = Join-Path $bundleDir "Lib"
           Copy-Item -Path (Join-Path $srcDir "Lib") -Destination $libTarget -Recurse -Force
 
@@ -113,13 +73,11 @@ jobs:
             }
           }
 
-          # 写入便携模式 ._pth 文件，避免受系统环境变量或全局 site-packages 干扰
-          $majorMinor = "python310._pth"
           @(
             "."
             "Lib"
             "DLLs"
-          ) | Set-Content -Path (Join-Path $bundleDir $majorMinor) -Encoding ASCII
+          ) | Set-Content -Path (Join-Path $bundleDir "python310._pth") -Encoding ASCII
 
           Compress-Archive -Path "$bundleDir\*" -DestinationPath $zipPath -Force
           Get-FileHash -Algorithm SHA256 $zipPath | Format-List | Out-File (Join-Path $env:OUT_DIR "SHA256SUMS.txt")
@@ -147,9 +105,7 @@ jobs:
           Get-ChildItem -Path $env:OUT_DIR -Filter "*.zip" | Copy-Item -Destination $stageDir -Force
           Get-ChildItem -Path $env:OUT_DIR -Filter "SHA256SUMS.txt" | Copy-Item -Destination $stageDir -Force
 
-          # 清理中间工作与缓存目录
-          if (Test-Path $env:WORK_DIR) { Remove-Item -Path $env:WORK_DIR -Recurse -Force -ErrorAction SilentlyContinue }
-          if (Test-Path $env:TMP_DIR)  { Remove-Item -Path $env:TMP_DIR -Recurse -Force -ErrorAction SilentlyContinue }
+          if (Test-Path $env:TMP_DIR) { Remove-Item -Path $env:TMP_DIR -Recurse -Force -ErrorAction SilentlyContinue }
 
       - name: Upload portable Python artifact
         uses: actions/upload-artifact@v4
