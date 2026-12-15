@@ -1,0 +1,92 @@
+name: Build QuickJS (Windows Stable v0.17.0)
+
+# 仅按需手动触发或推送标签时运行，避免频繁无意义跑 CI
+on:
+  workflow_dispatch:
+    inputs:
+      qjs_version:
+        description: "QuickJS-NG tag to build (avoid latest)"
+        required: true
+        default: "v0.17.0"
+      arch:
+        description: "Target architecture (x64 or Win32)"
+        required: true
+        default: "x64"
+
+# 关闭 GitHub Actions 默认的遥测/调试附加行为
+env:
+  DO_NOT_TRACK: "1"
+  TELEMETRY_OPTOUT: "1"
+  ACTIONS_STEP_DEBUG: "false"
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout QuickJS-NG (pinned tag)
+        uses: actions/checkout@v4
+        with:
+          repository: quickjs-ng/quickjs
+          ref: ${{ inputs.qjs_version || 'v0.17.0' }}
+          fetch-depth: 1
+
+      - name: Setup MSVC x64 / Win32 environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ inputs.arch || 'x64' }}
+
+      - name: Configure with CMake (Release, Static)
+        run: |
+          $arch = "${{ inputs.arch }}"
+          if ([string]::IsNullOrWhiteSpace($arch)) { $arch = "x64" }
+
+          cmake -S . -B build `
+            -A $arch `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DBUILD_SHARED_LIBS=OFF `
+            -DBUILD_TESTING=OFF
+
+      - name: Build Release artifacts
+        run: |
+          cmake --build build --config Release --parallel
+
+      - name: Smoke test qjs.exe
+        run: |
+          $qjs = Get-ChildItem -Path .\build -Filter "qjs.exe" -Recurse | Select-Object -First 1
+          if (-not $qjs) {
+            Write-Error "qjs.exe not found"
+            exit 1
+          }
+          & $qjs.FullName -e "print('quickjs-ok', 1 + 2)"
+
+      - name: Package portable output
+        run: |
+          $ver = "${{ inputs.qjs_version }}"
+          if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "v0.17.0" }
+          $arch = "${{ inputs.arch }}"
+          if ([string]::IsNullOrWhiteSpace($arch)) { $arch = "x64" }
+
+          $outDir = "dist/quickjs-$ver-windows-$arch"
+          New-Item -ItemType Directory -Path "$outDir\bin", "$outDir\lib", "$outDir\include" -Force | Out-Null
+
+          Get-ChildItem -Path .\build -Filter "*.exe" -Recurse | Copy-Item -Destination "$outDir\bin" -Force
+          Get-ChildItem -Path .\build -Filter "*.lib" -Recurse | Copy-Item -Destination "$outDir\lib" -Force
+
+          Copy-Item -Path .\quickjs.h -Destination "$outDir\include" -Force -ErrorAction SilentlyContinue
+          Copy-Item -Path .\quickjs-libc.h -Destination "$outDir\include" -Force -ErrorAction SilentlyContinue
+
+          Compress-Archive -Path "$outDir\*" -DestinationPath "dist/quickjs-$ver-windows-$arch.zip" -Force
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: quickjs-windows-release
+          path: dist/*.zip
+          if-no-files-error: true
