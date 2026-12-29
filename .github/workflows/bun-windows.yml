@@ -1,0 +1,220 @@
+
+name: Build Bun 1.2.22 - Windows x64
+
+on:
+  workflow_dispatch:
+    inputs:
+      bun_version:
+        description: Bun source tag
+        required: true
+        default: bun-v1.2.22
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bun-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BUN_VERSION: "1.2.22"
+  BOOTSTRAP_VERSION: "1.2.22"
+  RUST_VERSION: "1.85.1"
+  GO_VERSION: "1.24.2"
+  NODE_VERSION: "22.14.0"
+  LLVM_VERSION: "19.1.7"
+
+  DO_NOT_TRACK: "1"
+  CI: "true"
+  COMSPEC: "C:\\Windows\\System32\\cmd.exe"
+
+jobs:
+  build:
+    name: Build Bun Windows x64
+    runs-on: windows-2022
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout Bun source
+        uses: actions/checkout@v4
+        with:
+          repository: oven-sh/bun
+          ref: ${{ inputs.bun_version || 'bun-v1.2.22' }}
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Setup bootstrap Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.2.22"
+
+      - name: Verify bootstrap Bun
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          bun --version
+          if ((bun --version).Trim() -ne "1.2.22") {
+            throw "Unexpected bootstrap Bun version"
+          }
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.85.1
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24.2"
+          cache: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22.14.0"
+
+      - name: Setup Ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3.7"
+          bundler-cache: false
+
+      - name: Install NASM
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          choco install nasm --version=2.16.03 --no-progress -y
+
+      - name: Setup LLVM 19.1.7
+        uses: llvm-actions/setup-llvm@v1
+        with:
+          version: "19.1.7"
+
+      - name: Verify toolchains
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          rustc --version
+          cargo --version
+          go version
+          node --version
+          ruby --version
+          clang --version
+          cmake --version
+          git --version
+
+          if (!(Get-Command nasm -ErrorAction SilentlyContinue)) {
+            throw "NASM not found"
+          }
+
+      - name: Initialize Visual Studio environment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          if (!(Test-Path ".\scripts\vs-shell.ps1")) {
+            throw "Upstream VS environment script not found"
+          }
+
+          . .\scripts\vs-shell.ps1
+
+          if (!(Get-Command cl.exe -ErrorAction SilentlyContinue)) {
+            throw "MSVC compiler not available"
+          }
+
+          if (!(Get-Command rc.exe -ErrorAction SilentlyContinue)) {
+            throw "Microsoft Resource Compiler not available"
+          }
+
+          cl.exe /Bv
+
+      - name: Build Bun Release
+        shell: pwsh
+        env:
+          DO_NOT_TRACK: "1"
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          . .\scripts\vs-shell.ps1
+
+          $env:DO_NOT_TRACK = "1"
+          $env:CI = "true"
+          $env:COMSPEC = "C:\Windows\System32\cmd.exe"
+
+          bun run build:release
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Bun Release compilation failed"
+          }
+
+      - name: Verify compiled executable
+        shell: pwsh
+        env:
+          DO_NOT_TRACK: "1"
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $binary = ".\build\release\bun.exe"
+
+          if (!(Test-Path $binary)) {
+            throw "Compiled bun.exe not found"
+          }
+
+          & $binary --version
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Compiled executable failed"
+          }
+
+          & $binary --revision
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Revision check failed"
+          }
+
+      - name: Prepare portable package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $source = ".\build\release\bun.exe"
+          $output = ".\dist\bun-windows-x64"
+
+          New-Item -ItemType Directory -Force -Path $output | Out-Null
+
+          Copy-Item $source "$output\bun.exe"
+
+          @"
+          Bun Windows x64
+          Version: $env:BUN_VERSION
+          Source: oven-sh/bun
+          Build: Release
+          Architecture: x86_64
+          Compiler: MSVC + LLVM 19.1.7
+          Telemetry: DO_NOT_TRACK=1
+          "@ | Set-Content "$output\BUILD-INFO.txt" -Encoding UTF8
+
+          Compress-Archive `
+            -Path "$output\*" `
+            -DestinationPath ".\dist\bun-windows-x64.zip" `
+            -CompressionLevel Optimal
+
+          $hash = (Get-FileHash `
+            ".\dist\bun-windows-x64.zip" `
+            -Algorithm SHA256).Hash.ToLower()
+
+          "$hash  bun-windows-x64.zip" |
+            Set-Content ".\dist\SHA256SUMS.txt" -Encoding ASCII
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: bun-windows-x64-${{ inputs.bun_version || '1.2.22' }}
+          path: |
+            dist/bun-windows-x64.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
