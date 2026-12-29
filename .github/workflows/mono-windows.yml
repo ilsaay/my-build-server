@@ -1,0 +1,145 @@
+
+name: Build Mono 6.12.0 Stable - Windows x64
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "mono-6.12.0*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Windows x64 / Mono 6.12.0
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout Mono 6.12.0
+        uses: actions/checkout@v4
+        with:
+          repository: mono/mono
+          ref: mono-6.12.0.182
+          fetch-depth: 1
+          submodules: recursive
+
+      - name: Install MSYS2 MinGW-w64
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            base-devel
+            git
+            patch
+            perl
+            python
+            autoconf
+            automake
+            libtool
+            gettext-devel
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-pkgconf
+
+      - name: Verify source version
+        shell: msys2 {0}
+        run: |
+          set -e
+          grep -q 'AC_INIT(mono, \[6.12.0\]' configure.ac
+          echo "Mono 6.12.0 source verified"
+
+      - name: Configure Mono
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+
+          export CC=gcc
+          export CXX=g++
+          export CFLAGS="-O2 -DNDEBUG"
+          export CXXFLAGS="-O2 -DNDEBUG"
+
+          ./autogen.sh \
+            --prefix="$PWD/_install" \
+            --host=x86_64-w64-mingw32 \
+            --with-sgen=yes \
+            --with-libgc=none \
+            --disable-nls
+
+      - name: Bootstrap compiler
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          make get-monolite-latest
+
+      - name: Compile Mono
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          make -j2
+
+      - name: Install Mono
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          make install
+
+      - name: Remove non-runtime files
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+
+          ROOT="$PWD/_install"
+
+          rm -rf \
+            "$ROOT/share/doc" \
+            "$ROOT/share/man" \
+            "$ROOT/share/gtk-doc" \
+            "$ROOT/include" \
+            "$ROOT/lib/pkgconfig"
+
+          find "$ROOT" -type f \
+            \( -name '*.la' -o -name '*.a' \) \
+            -delete
+
+          echo "Removed documentation and development-only files"
+
+      - name: Verify installation
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+
+          test -f _install/bin/mono.exe
+
+          _install/bin/mono.exe --version
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $source = Join-Path $PWD "_install"
+          $archive = Join-Path $PWD "mono-6.12.0-windows-x64-minimal.zip"
+
+          if (!(Test-Path "$source/bin/mono.exe")) {
+              throw "Mono runtime executable not found."
+          }
+
+          Compress-Archive `
+              -Path "$source/*" `
+              -DestinationPath $archive `
+              -CompressionLevel Optimal
+
+          $hash = (Get-FileHash $archive -Algorithm SHA256).Hash
+          "$hash  mono-6.12.0-windows-x64-minimal.zip" |
+              Out-File "SHA256SUMS.txt" -Encoding ascii
+
+      - name: Upload Windows x64 package
+        uses: actions/upload-artifact@v4
+        with:
+          name: mono-6.12.0-windows-x64-minimal
+          path: |
+            mono-6.12.0-windows-x64-minimal.zip
+            SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
