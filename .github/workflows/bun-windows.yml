@@ -1,26 +1,32 @@
-name: Build Bun (Pinned Toolchain, Telemetry-Stripped, Dynamic)
+name: Build Bun (Pinned Rust, Telemetry-Stripped, Dynamic)
 
 on:
   workflow_dispatch:
     inputs:
       bun_ref:
-        description: "稳定的 Bun tag 或 commit（需自行核对 oven-sh/bun releases，勿假定为 Rust 重写版）"
+        description: "稳定的 Bun tag/ref（注：官方非 Rust 重写版，需按实际源码核对）"
         required: true
         default: "bun-v1.1.38"
       rust_toolchain:
         description: "固定较老的 Rust 版本（避免使用最新 stable）"
         required: true
         default: "1.79.0"
+      enable_ccache:
+        description: "是否启用 ccache（若未安装建议保持 false）"
+        required: true
+        default: "false"
+      telemetry_patch_path:
+        description: "可选：本地去遥测补丁路径（相对仓库根，留空则仅做扫描与环境变量禁用）"
+        required: false
+        default: ""
 
 permissions:
   contents: read
 
 env:
-  # 常见遥测/统计禁用开关（实际是否生效取决于目标版本源码）
   DO_NOT_TRACK: "1"
   BUN_TELEMETRY_DISABLE: "1"
   CARGO_TERM_COLOR: "always"
-  # 倾向动态链接（避免强行全静态 musl/static 打包）
   RUSTFLAGS: "-C target-feature=-crt-static"
   LDFLAGS: ""
 
@@ -44,66 +50,84 @@ jobs:
 
       - name: Install system & dynamic build dependencies
         run: |
+          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake ninja-build pkg-config \
-            clang lld llvm python3 git curl ca-certificates \
+            build-essential cmake ninja-build pkg-config ccache \
+            clang-16 lld-16 llvm-16 python3 git curl ca-certificates \
             libicu-dev zlib1g-dev libssl-dev
 
-      - name: Strip telemetry hooks (best-effort patch guard)
+      - name: Strip telemetry hooks (scan & optional patch)
         shell: bash
         run: |
           set -euo pipefail
-          # 1. 清理仓库内可能存在的默认上报/遥测配置或脚本（按实际目录存在性处理）
-          find . -maxdepth 4 -iname "*telemetry*" -o -iname "*analytics*" | head -n 50 || true
+          { find . -maxdepth 4 \( -iname "*telemetry*" -o -iname "*analytics*" \) || true; } | head -n 50
 
-          # 2. 若存在构建脚本/源码中的上报开关，可在此打本地 .patch
-          # 示例（需按实际 tag 校验行号与符号）：
-          # git apply --check patches/disable-telemetry.patch && git apply patches/disable-telemetry.patch
+          if [ -n "${{ inputs.telemetry_patch_path }}" ]; then
+            if [ -f "${{ inputs.telemetry_patch_path }}" ]; then
+              git apply --check "${{ inputs.telemetry_patch_path }}"
+              git apply "${{ inputs.telemetry_patch_path }}"
+            else
+              echo "::error::未找到补丁文件: ${{ inputs.telemetry_patch_path }}"
+              exit 1
+            fi
+          fi
 
-      - name: Mitigate common build bugs (cmake / jemalloc / lockfiles)
+      - name: Sync submodules & mitigate common build bugs
         shell: bash
         run: |
           set -euo pipefail
-          # 常见坑 1：子模块残留或浅克隆导致的 CMake/Cargo 校验失败
           git submodule sync --recursive
           git submodule update --init --recursive --force
 
-          # 常见坑 2：部分老版本在较新 glibc/clang 下对严格告警报错，关闭 -Werror 仅作排障兜底
+          export CC=/usr/lib/llvm-16/bin/clang
+          export CXX=/usr/lib/llvm-16/bin/clang++
           export CFLAGS="${CFLAGS:-} -Wno-error"
           export CXXFLAGS="${CXXFLAGS:-} -Wno-error"
 
-          # 常见坑 3：若存在 Rust crate 且 lockfile 与老 rustc 不兼容，先检查而非盲目改锁
           if [ -f Cargo.toml ]; then
             rustc --version
             cargo --version
           fi
 
-      - name: Build (dynamic linking path)
+          if [ -f Makefile ]; then
+            { grep -E "release|build|zig|cmake" Makefile || true; } | head -n 30
+          fi
+
+      - name: Configure & build (dynamic linking path)
         shell: bash
         run: |
           set -euo pipefail
-          # 说明：oven-sh/bun 官方构建以 Zig/CMake/Ninja 为主，并非纯 Cargo 工作区。
-          # 若你确认目标分支/fork 存在纯 Rust 入口，可替换为对应 cargo build 命令。
-          if [ -f Makefile ]; then
-            grep -E "release|build|zig|cmake" Makefile | head -n 30 || true
+          CCACHE_FLAG="OFF"
+          if [ "${{ inputs.enable_ccache }}" = "true" ] && command -v ccache >/dev/null 2>&1; then
+            CCACHE_FLAG="ON"
           fi
 
-          # 示例：动态链接优先的 CMake/Ninja 探测（具体 target 名需按所选 tag 调整）
           mkdir -p build-dynamic
           cmake -S . -B build-dynamic -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DBUILD_SHARED_LIBS=ON
-          ninja -C build-dynamic || {
-            echo "::warning::目标版本未提供顶层动态 CMake target，请核对 bun 对应 tag 的 build 文档或改用对应 fork。"
-            exit 1
-          }
+            -DCMAKE_C_COMPILER=/usr/lib/llvm-16/bin/clang \
+            -DCMAKE_CXX_COMPILER=/usr/lib/llvm-16/bin/clang++ \
+            -DBUILD_SHARED_LIBS=ON \
+            -DENABLE_CCACHE="${CCACHE_FLAG}"
+
+          ninja -C build-dynamic
 
       - name: Verify dynamic linkage & basic runtime
         shell: bash
         run: |
-          BIN=$(find build-dynamic -type f -executable -name "bun*" | head -n 1 || true)
-          if [ -n "${BIN}" ]; then
-            ldd "${BIN}" || true
-            "${BIN}" --version || true
+          set -euo pipefail
+          BIN=$(find build-dynamic -maxdepth 3 -type f -executable -name "bun*" | head -n 1 || true)
+          if [ -z "${BIN}" ]; then
+            echo "::warning::未在 build-dynamic 顶层找到可执行文件，请检查目标 tag 的 CMake target。"
+            exit 1
           fi
+          echo "Found binary: ${BIN}"
+          ldd "${BIN}" || true
+          "${BIN}" --version || true
+
+      - name: Upload build artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bun
