@@ -130,4 +130,8 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: bun
+          name: bun-dynamic-${{ inputs.bun_ref }}
+          path: |
+            build-dynamic/bun*
+            build-dynamic/*.so*
+          if-no-files-found: ignore
